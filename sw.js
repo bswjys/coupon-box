@@ -1,9 +1,10 @@
-/* 쿠폰함 · 오프라인 캐시 (v1)
- *  - HTML·코드: 네트워크 우선 → 오프라인일 때만 캐시 (새 HTML + 옛 JS 섞임 방지)
+/* 쿠폰함 · 오프라인 캐시 (v5)
+ *  - HTML·코드·data.enc.json: 네트워크 우선 → 오프라인일 때만 캐시 (새 HTML + 옛 JS 섞임 방지)
  *  - 아이콘·manifest: 캐시 우선
+ *  - 서버에는 암호문(data.enc.json)만 있다. 평문 data.json은 배포하지 않는다.
  */
-const CACHE = 'coupon-box-v4';
-const VERSION = '4';
+const CACHE = 'coupon-box-v5';
+const VERSION = '5';
 const ASSETS = [
   './',
   './index.html',
@@ -17,9 +18,12 @@ const ASSETS = [
   './icon-512.png',
   './icon-maskable-512.png',
   './icon-180.png',
+  './data.enc.json',
+  './robots.txt',
 ];
 
 const isCode = (path) => /\/app\.js$/.test(path) || /\/styles\.css$/.test(path);
+const isData = (path) => /\.(json|html)$/.test(path);
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -65,6 +69,13 @@ self.addEventListener('fetch', (event) => {
 
   if (isCode(url.pathname)) {
     const key = /\/app\.js$/.test(url.pathname) ? './app.js' : './styles.css';
+    event.respondWith(networkFirst(req, key));
+    return;
+  }
+
+  // 암호문·manifest는 늘 새로 받는다 (쿠폰이 갱신되면 바로 반영)
+  if (isData(url.pathname)) {
+    const key = './' + url.pathname.split('/').pop();
     event.respondWith(networkFirst(req, key));
     return;
   }

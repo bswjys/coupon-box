@@ -120,6 +120,93 @@ p, h1, h2, h3 { margin: 0; }
   transition: transform .12s ease;
 }
 .icon-btn:active { transform: scale(.94); }
+.topbar-actions { display: flex; align-items: center; gap: 8px; }
+
+/* ── 잠금 화면 (AES-256-GCM) ───────────────────────── */
+.lock {
+  position: fixed; inset: 0; z-index: 70;
+  display: flex; align-items: center; justify-content: center;
+  padding: calc(24px + env(safe-area-inset-top)) 20px calc(24px + env(safe-area-inset-bottom));
+  background: var(--bg);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.lock-card {
+  width: 100%;
+  max-width: 380px;
+  background: #fff;
+  border-radius: 24px;
+  padding: 30px 22px 24px;
+  box-shadow: var(--shadow);
+  text-align: center;
+}
+.lock-badge {
+  position: relative;
+  width: 76px; height: 76px;
+  margin: 0 auto 16px;
+  border-radius: 22px;
+  background: var(--blue-soft);
+  display: grid; place-items: center;
+}
+.lock-badge img { width: 48px; height: 48px; border-radius: 12px; }
+.lock-pin {
+  position: absolute; right: -8px; bottom: -8px;
+  width: 30px; height: 30px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 2px 6px rgba(23, 31, 40, .18);
+  display: grid; place-items: center;
+  font-size: 15px;
+}
+.lock-kicker { font-size: 11.5px; font-weight: 800; letter-spacing: 1.4px; color: var(--blue-dark); }
+.lock-title { margin: 6px 0 6px; font-size: 27px; font-weight: 800; letter-spacing: -0.9px; }
+.lock-sub { font-size: 14px; color: var(--ink-3); line-height: 1.5; margin-bottom: 20px; }
+.lock-form { display: grid; gap: 10px; }
+.lock-input {
+  width: 100%; height: 54px;
+  padding: 0 16px;
+  border: 0; border-radius: 14px;
+  background: var(--soft);
+  box-shadow: inset 0 0 0 1px var(--line);
+  font-size: 17px; font-weight: 600;
+  letter-spacing: 0;
+}
+.lock-input:focus { outline: none; box-shadow: inset 0 0 0 2px var(--blue); background: #fff; }
+.lock-remember {
+  display: flex; align-items: center; gap: 8px;
+  padding: 2px 4px 4px;
+  font-size: 13.5px; font-weight: 600; color: var(--ink-2);
+  text-align: left;
+}
+.lock-remember input { width: 19px; height: 19px; accent-color: var(--blue); }
+.lock-open {
+  width: 100%; height: 54px;
+  border-radius: 14px;
+  background: var(--blue);
+  color: #fff;
+  font-size: 16.5px; font-weight: 800;
+  letter-spacing: -0.3px;
+  transition: transform .12s ease, background .12s ease;
+}
+.lock-open:active:not(:disabled) { transform: scale(.985); background: var(--blue-dark); }
+.lock-open:disabled { background: #B0CDFB; cursor: default; }
+.lock-error {
+  margin: 2px auto 0;
+  font-size: 13px; font-weight: 700; color: var(--red);
+  background: var(--red-soft);
+  border-radius: 10px;
+  padding: 9px 11px;
+  line-height: 1.45;
+}
+.lock-note { margin-top: 18px; font-size: 11.5px; color: var(--ink-4); line-height: 1.55; }
+.lock.shake .lock-card { animation: lockShake .42s ease; }
+@keyframes lockShake {
+  0%, 100% { transform: translateX(0); }
+  20% { transform: translateX(-7px); }
+  40% { transform: translateX(6px); }
+  60% { transform: translateX(-4px); }
+  80% { transform: translateX(3px); }
+}
 
 /* ── 탭 ───────────────────────── */
 .tabs {
@@ -683,15 +770,15 @@ input[type="date"].input { padding-right: 10px; }
 }
 .shot + .shot { margin-top: 10px; }
 .shot img { width: 100%; max-height: 46vh; object-fit: contain; background: #fff; }
-.shot-thumbs { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+.shot-thumbs { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
 .shot-thumb {
-  width: 84px; height: 84px;
+  width: 100%; height: 96px;
   border-radius: 13px;
   overflow: hidden;
   background: #fff;
   box-shadow: inset 0 0 0 1px var(--line);
 }
-.shot-thumb img { width: 100%; height: 100%; object-fit: cover; }
+.shot-thumb img { width: 100%; height: 100%; object-fit: contain; background: #fff; }
 .shot-hint {
   margin: 8px 2px 0;
   font-size: 11.5px; font-weight: 600; color: var(--ink-3);
@@ -794,7 +881,10 @@ input[type="date"].input { padding-right: 10px; }
   padding: 11px 13px;
   font-size: 12.5px; font-weight: 600; color: var(--ink-2);
   font-variant-numeric: tabular-nums;
+  display: grid; gap: 4px;
 }
+.more-info span { display: block; }
+.more-lock { color: var(--blue-dark); font-weight: 700; }
 .more-btn {
   width: 100%;
   display: flex; align-items: center; gap: 12px;

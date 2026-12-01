@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
 <title>쿠폰함</title>
 <meta name="description" content="사진첩에 묻힌 기프티콘·쿠폰을 사진으로 담아 두고, 기한이 가까운 순서로 꺼내 쓰는 혼자 쓰는 쿠폰함.">
+<meta name="robots" content="noindex, nofollow, noarchive">
 <meta name="theme-color" content="#F2F4F6">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
@@ -14,10 +15,37 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <link rel="icon" href="./icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="./icon-180.png">
-<link rel="stylesheet" href="./styles.css?v=4">
+<link rel="stylesheet" href="./styles.css?v=5">
 </head>
 <body>
-<div class="app" id="app">
+
+<!-- ── 잠금 화면 ─────────────────────────────
+     data.enc.json을 비밀번호로 풀기 전에는 쿠폰이 하나도 화면에 그려지지 않는다. -->
+<div class="lock" id="lockScreen" hidden>
+  <div class="lock-card">
+    <div class="lock-badge" aria-hidden="true">
+      <img src="./icon.svg" alt="" width="56" height="56">
+      <span class="lock-pin">🔒</span>
+    </div>
+    <p class="lock-kicker">COUPON BOX</p>
+    <h1 class="lock-title">쿠폰함</h1>
+    <p class="lock-sub">비밀번호를 입력하면 쿠폰을 열어요</p>
+    <form class="lock-form" id="lockForm" novalidate>
+      <input class="lock-input" id="lockPass" type="password" name="password"
+             placeholder="비밀번호" autocomplete="current-password" enterkeyhint="go"
+             aria-label="비밀번호" autocapitalize="off" autocorrect="off" spellcheck="false">
+      <label class="lock-remember">
+        <input type="checkbox" id="lockRemember" checked>
+        <span>이 기기에 기억하기</span>
+      </label>
+      <button type="submit" class="lock-open" id="lockSubmit">열기</button>
+      <p class="lock-error" id="lockError" role="alert" hidden></p>
+    </form>
+    <p class="lock-note">🔒 쿠폰은 AES-256-GCM으로 잠가 서버에 두고, 비밀번호는 이 기기 밖으로 나가지 않아요.</p>
+  </div>
+</div>
+
+<div class="app" id="app" hidden>
 
   <header class="topbar">
     <div class="brand">
@@ -27,13 +55,21 @@
         <h1 class="brand-title">쿠폰함</h1>
       </div>
     </div>
-    <button type="button" class="icon-btn" id="moreBtn" aria-label="백업·복원 열기" aria-haspopup="dialog">
-      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
-        <circle cx="5" cy="12" r="1.9" fill="currentColor"/>
-        <circle cx="12" cy="12" r="1.9" fill="currentColor"/>
-        <circle cx="19" cy="12" r="1.9" fill="currentColor"/>
-      </svg>
-    </button>
+    <div class="topbar-actions">
+      <button type="button" class="icon-btn" id="lockBtnTop" aria-label="지금 잠그기">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+          <rect x="4.5" y="10.5" width="15" height="9.5" rx="2.6" fill="none" stroke="currentColor" stroke-width="2"/>
+          <path d="M8 10.5V7.6a4 4 0 0 1 8 0v2.9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+      </button>
+      <button type="button" class="icon-btn" id="moreBtn" aria-label="백업·복원 열기" aria-haspopup="dialog">
+        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+          <circle cx="5" cy="12" r="1.9" fill="currentColor"/>
+          <circle cx="12" cy="12" r="1.9" fill="currentColor"/>
+          <circle cx="19" cy="12" r="1.9" fill="currentColor"/>
+        </svg>
+      </button>
+    </div>
   </header>
 
   <div class="tabs" id="tabTabs" role="tablist" aria-label="쿠폰 상태">
@@ -257,7 +293,11 @@
         <span class="more-copy"><strong>백업 파일로 복원하기</strong><small>지금 쿠폰은 백업 내용으로 바뀌어요</small></span>
       </button>
       <input type="file" id="restoreInput" accept=".json,application/json" hidden>
-      <p class="sheet-foot-note">실시간 공유는 없어요. 이 기기의 저장 공간에만 남습니다.</p>
+      <button type="button" class="more-btn" id="lockBtnMore">
+        <span class="more-icon" aria-hidden="true">🔒</span>
+        <span class="more-copy"><strong>지금 잠그기</strong><small>비밀번호를 다시 물어봐요</small></span>
+      </button>
+      <p class="sheet-foot-note">쿠폰은 이 기기에 저장되고, 피클이 보내 준 쿠폰은 암호화된 파일로만 오가요.</p>
     </div>
   </div>
 </div>
@@ -276,6 +316,6 @@
 
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
-<script src="./app.js?v=4"></script>
+<script src="./app.js?v=5"></script>
 </body>
 </html>

@@ -1,3 +1,10 @@
 .dev/
 __pycache__/
 *.pyc
+
+# 평문 데이터·비밀번호·점검 산출물은 절대 커밋하지 않는다 (배포는 data.enc.json 암호문만)
+data.json
+data.plain.json
+.vault_key
+test_report.json
+live_report.json

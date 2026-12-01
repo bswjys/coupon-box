@@ -1,11 +1,15 @@
 (() => {
   'use strict';
 
-  const VERSION = '1';
+  const VERSION = '2';
   const DB_NAME = 'coupon-box';
   const DB_VERSION = 1;
   const STORE = 'coupons';
   const LS_KEY = 'couponbox.v1';
+  /* 잠금 — 서버에 올라가는 쿠폰은 data.enc.json(암호문) 하나뿐이다 */
+  const ENC_URL = './data.enc.json';
+  const LS_PASS = 'couponbox.pass.v1';
+  const LS_META = 'couponbox.meta.v1';
   const MAX_PHOTOS = 3;
   const MAX_SIDE = 1600;
   const QUALITY = 0.82;
@@ -13,7 +17,13 @@
 
   const CAT_LABEL = { cafe: '카페·간식', food: '외식·치킨', mart: '마트·편의점', etc: '기타' };
 
-  const state = { items: [], tab: 'available', cat: 'all', q: '', mode: 'idb' };
+  const state = {
+    items: [], tab: 'available', cat: 'all', q: '', mode: 'idb',
+    locked: true,          /* 잠금 화면을 지나기 전에는 아무것도 그리지 않는다 */
+    pass: null,            /* 이번 화면에서만 들고 있는 비밀번호 (복호화용) */
+    env: null,             /* 마지막으로 받은 data.enc.json */
+    merge: null,           /* 마지막 병합 결과 {added, updated, kept, skipped, at} */
+  };
   let db = null;
   let form = null;
   let currentId = null;
@@ -240,9 +250,318 @@
     return it;
   }
 
+  /* ================= 잠금 (AES-256-GCM) =================
+     피클이 보내 준 쿠폰은 서버에 data.enc.json(암호문) 하나로만 올라간다.
+     브라우저에서 비밀번호로 PBKDF2-SHA256(300,000회) → 256bit 키를 만들어
+     AES-256-GCM을 그 자리에서 푼다. 풀기 전에는 쿠폰이 DOM에 아예 그려지지 않는다. */
+
+  let lockEl, lockFormEl, lockPassEl, lockRememberEl, lockSubmitEl, lockErrorEl;
+  let envelopePromise = null;
+
+  function b64ToBytes(b64) {
+    const bin = atob(String(b64 || ''));
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function decryptEnvelope(env, password) {
+    if (!env || Number(env.v) !== 1 || env.alg !== 'AES-256-GCM' || !env.salt || !env.iv || !env.ct) {
+      return Promise.reject(new Error('bad-envelope'));
+    }
+    const subtle = window.crypto && window.crypto.subtle;
+    if (!subtle) return Promise.reject(new Error('no-webcrypto'));
+    const encoded = new TextEncoder().encode(String(password || ''));
+    const iterations = Number(env.iter) || 300000;
+    return subtle.importKey('raw', encoded, { name: 'PBKDF2' }, false, ['deriveKey'])
+      .then((base) => subtle.deriveKey(
+        { name: 'PBKDF2', salt: b64ToBytes(env.salt), iterations, hash: 'SHA-256' },
+        base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']))
+      .then((key) => subtle.decrypt(
+        { name: 'AES-GCM', iv: b64ToBytes(env.iv), tagLength: 128 },
+        key, b64ToBytes(env.ct)))
+      .then((plain) => JSON.parse(new TextDecoder().decode(plain)));
+  }
+
+  /* 암호문은 늘 네트워크에서 새로 받는다 (오프라인일 때만 서비스워커 캐시) */
+  function fetchEnvelope() {
+    if (envelopePromise) return envelopePromise;
+    envelopePromise = fetch(`${ENC_URL}?t=${Date.now()}`, { cache: 'no-store' })
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      })
+      .then((env) => { envelopePromise = null; state.env = env; return env; })
+      .catch((err) => { envelopePromise = null; throw err; });
+    return envelopePromise;
+  }
+
+  function storedPass() {
+    try { return localStorage.getItem(LS_PASS) || ''; } catch (err) { return ''; }
+  }
+  function savePass(value) {
+    try { localStorage.setItem(LS_PASS, value); } catch (err) { /* 사생활 보호 모드 */ }
+  }
+  function forgetPass() {
+    try { localStorage.removeItem(LS_PASS); } catch (err) { /* 사생활 보호 모드 */ }
+  }
+
+  /* 연결 문제와 비밀번호 불일치를 나눠서 안내한다 */
+  function isNetworkError(err) {
+    const msg = String((err && err.message) || err || '');
+    return /^HTTP\b|Failed to fetch|NetworkError|no-webcrypto|bad-envelope/i.test(msg);
+  }
+
+  function setLockError(message) {
+    if (!lockErrorEl) return;
+    if (!message) {
+      lockErrorEl.textContent = '';
+      lockErrorEl.hidden = true;
+      return;
+    }
+    lockErrorEl.textContent = message;
+    lockErrorEl.hidden = false;
+  }
+
+  function shakeLock() {
+    if (!lockEl) return;
+    lockEl.classList.remove('shake');
+    void lockEl.offsetWidth;
+    lockEl.classList.add('shake');
+    setTimeout(() => lockEl.classList.remove('shake'), 460);
+  }
+
+  function setLockBusy(on) {
+    if (lockPassEl) lockPassEl.readOnly = !!on;
+    if (lockSubmitEl) {
+      lockSubmitEl.disabled = !!on;
+      lockSubmitEl.setAttribute('aria-busy', on ? 'true' : 'false');
+      lockSubmitEl.textContent = on ? '여는 중…' : '열기';
+    }
+  }
+
+  /* 잠글 때 화면에 남은 쿠폰·사진을 통째로 지운다 */
+  function wipeList() {
+    if (els.couponGrid) els.couponGrid.innerHTML = '';
+    if (els.countAvailable) els.countAvailable.textContent = '0';
+    if (els.countDone) els.countDone.textContent = '0';
+    if (els.listCount) els.listCount.textContent = '쿠폰 0개';
+    if (els.emptyState) els.emptyState.hidden = true;
+    if (els.soonNote) els.soonNote.hidden = true;
+  }
+
+  function closeAllSheets() {
+    ['addWrap', 'detailWrap', 'moreWrap', 'confirmWrap', 'zoomWrap', 'cropWrap'].forEach((key) => {
+      if (els[key]) els[key].hidden = true;
+    });
+    form = null;
+    currentId = null;
+    confirmResolver = null;
+    lockBody();
+  }
+
+  function showLock(opts) {
+    const options = opts || {};
+    state.locked = true;
+    state.pass = null;
+    state.items = [];
+    state.env = null;
+    currentId = null;
+    form = null;
+    closeAllSheets();
+    wipeList();
+    if (els.app) els.app.hidden = true;
+    if (lockEl) lockEl.hidden = false;
+    setLockError('');
+    setLockBusy(false);
+    if (lockPassEl) lockPassEl.value = '';
+    if (options.focus && lockPassEl) {
+      try { lockPassEl.focus({ preventScroll: true }); } catch (err) { /* 무시 */ }
+    }
+    window.scrollTo(0, 0);
+    document.documentElement.dataset.ready = '1';
+  }
+
+  /* 잠금을 열었을 때 — remember(true/false)를 주면 저장 규칙을 바꾸고, 생략하면 그대로 둔다 */
+  async function applyUnlocked(payload, password, remember) {
+    if (!payload || !Array.isArray(payload.items)) throw new Error('bad-data');
+    state.pass = password;
+    const result = await mergeServerItems(payload.items);
+    state.items = result.items;
+    state.merge = result.stats;
+    state.locked = false;
+    if (remember === true) savePass(password);
+    else if (remember === false) forgetPass();
+    if (lockEl) lockEl.hidden = true;
+    setLockError('');
+    setLockBusy(false);
+    if (lockPassEl) lockPassEl.value = '';
+    if (els.app) els.app.hidden = false;
+    render();
+    document.documentElement.dataset.ready = '1';
+    if (result.stats.added > 0) {
+      toast(`새로 받은 쿠폰 ${result.stats.added}장을 담았어요`);
+    }
+  }
+
+  function tryPassword(password) {
+    const pw = String(password == null ? '' : password);
+    if (!pw) {
+      setLockError('비밀번호를 입력해 주세요.');
+      shakeLock();
+      return Promise.resolve(false);
+    }
+    setLockError('');
+    setLockBusy(true);
+    return (state.env ? Promise.resolve(state.env) : fetchEnvelope())
+      .then((env) => decryptEnvelope(env, pw))
+      .then((payload) => applyUnlocked(payload, pw, lockRememberEl ? lockRememberEl.checked : true)
+        .then(() => true))
+      .catch((err) => {
+        setLockBusy(false);
+        if (lockPassEl) {
+          lockPassEl.value = '';
+          try { lockPassEl.focus({ preventScroll: true }); } catch (e) { /* 무시 */ }
+        }
+        shakeLock();
+        setLockError(isNetworkError(err)
+          ? '암호화된 쿠폰을 못 불러왔어요. 연결을 확인하고 다시 시도해 주세요.'
+          : '비밀번호가 맞지 않아요. 다시 확인해 주세요.');
+        document.documentElement.dataset.ready = '1';
+        return false;
+      });
+  }
+
+  function lockNow() {
+    forgetPass();
+    showLock({ focus: false });
+  }
+
+  /* 첫 화면: 기억해 둔 비밀번호가 있으면 조용히 열고, 없으면 잠금 화면을 보여 준다 */
+  function bootLock() {
+    lockEl = els.lockScreen;
+    lockFormEl = els.lockForm;
+    lockPassEl = els.lockPass;
+    lockRememberEl = els.lockRemember;
+    lockSubmitEl = els.lockSubmit;
+    lockErrorEl = els.lockError;
+
+    if (lockFormEl) {
+      lockFormEl.addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        if (lockSubmitEl && lockSubmitEl.disabled) return;
+        tryPassword(lockPassEl ? lockPassEl.value : '');
+      });
+    }
+
+    const saved = storedPass();
+    if (!saved) {
+      showLock({ focus: false });
+      fetchEnvelope().catch(() => { /* 입력할 때 다시 시도한다 */ });
+      return;
+    }
+
+    if (lockEl) lockEl.hidden = false;
+    if (els.app) els.app.hidden = true;
+    setLockBusy(true);
+    fetchEnvelope()
+      .then((env) => decryptEnvelope(env, saved))
+      .then((payload) => applyUnlocked(payload, saved, undefined))
+      .catch((err) => {
+        setLockBusy(false);
+        if (!isNetworkError(err)) forgetPass();   /* 비밀번호가 바뀐 경우에만 지운다 */
+        showLock({ focus: false });
+      });
+  }
+
+  /* ================= 피클이 보낸 쿠폰 병합 =================
+     고유 id로 맞춰 넣되 폰에서 손댄 것은 덮지 않는다.
+       · deletedIds — 폰에서 지운 쿠폰은 다시 받아도 되살리지 않는다
+       · 로컬 updatedAt이 서버 판보다 같거나 새로우면(사용완료·잔액·수정) 그대로 둔다
+       · 서버에서 사라진 쿠폰도 폰에서는 지우지 않는다 */
+  function loadMeta() {
+    try {
+      const raw = localStorage.getItem(LS_META);
+      const meta = raw ? JSON.parse(raw) : null;
+      if (!meta || typeof meta !== 'object') throw new Error('empty');
+      return {
+        deletedIds: meta.deletedIds && typeof meta.deletedIds === 'object' ? meta.deletedIds : {},
+        mergedAt: Number(meta.mergedAt) || 0,
+        mergedCount: Number(meta.mergedCount) || 0,
+      };
+    } catch (err) {
+      return { deletedIds: {}, mergedAt: 0, mergedCount: 0 };
+    }
+  }
+
+  function saveMeta(meta) {
+    try { localStorage.setItem(LS_META, JSON.stringify(meta)); } catch (err) { /* 사생활 보호 모드 */ }
+  }
+
+  function rememberDeleted(id) {
+    if (!id) return;
+    const meta = loadMeta();
+    meta.deletedIds[id] = Date.now();
+    const ids = Object.keys(meta.deletedIds)
+      .sort((a, b) => meta.deletedIds[b] - meta.deletedIds[a]);
+    ids.slice(500).forEach((old) => { delete meta.deletedIds[old]; });
+    saveMeta(meta);
+  }
+
+  function forgetDeleted(ids) {
+    const meta = loadMeta();
+    let touched = false;
+    (ids || []).forEach((id) => {
+      if (meta.deletedIds[id]) { delete meta.deletedIds[id]; touched = true; }
+    });
+    if (touched) saveMeta(meta);
+  }
+
+  async function mergeServerItems(serverItems) {
+    const meta = loadMeta();
+    const byId = new Map(state.items.map((item) => [item.id, item]));
+    const changed = [];
+    const stats = { added: 0, updated: 0, kept: 0, skipped: 0, total: 0 };
+
+    (serverItems || []).forEach((raw) => {
+      if (!raw || !raw.id) return;
+      const mine = normalize(raw);
+      stats.total += 1;
+      if (meta.deletedIds[mine.id]) { stats.skipped += 1; return; }
+      const local = byId.get(mine.id);
+      if (local && Number(local.updatedAt) >= Number(mine.updatedAt)) {
+        stats.kept += 1;
+        return;
+      }
+      if (local) stats.updated += 1;
+      else stats.added += 1;
+      changed.push(mine);
+      byId.set(mine.id, mine);
+    });
+
+    const items = Array.from(byId.values());
+    if (changed.length) {
+      if (state.mode === 'idb') {
+        for (const item of changed) {
+          try { await idbPut(item); } catch (err) { /* 저장 실패해도 화면은 그린다 */ }
+        }
+      } else {
+        lsWrite(items);
+      }
+    }
+    if (stats.total) {
+      meta.mergedAt = Date.now();
+      meta.mergedCount = stats.total;
+      saveMeta(meta);
+    }
+    return { items, stats };
+  }
+
   /* ── 렌더 ───────────────────────── */
   function cacheEls() {
     [
+      'app', 'lockScreen', 'lockForm', 'lockPass', 'lockRemember', 'lockSubmit', 'lockError',
+      'lockBtnTop', 'lockBtnMore',
       'tabTabs', 'countAvailable', 'countDone', 'searchInput', 'searchClear', 'catChips',
       'soonNote', 'couponGrid', 'emptyState', 'emptyTitle', 'emptyDesc', 'listCount',
       'fabAdd', 'addWrap', 'addClose', 'addSave', 'addTitle', 'addBody', 'photoGrid',
@@ -1120,6 +1439,9 @@
       createdAt: base ? base.createdAt : now,
       updatedAt: now,
     });
+    /* 피클이 보낸 쿠폰이면 그 표시(와 바코드)를 고칠 때도 잃지 않는다 */
+    if (base && base.source) item.source = base.source;
+    if (base && base.barcode) item.barcode = base.barcode;
 
     const prev = state.items.slice();
     if (base) state.items = state.items.map((i) => (i.id === item.id ? item : i));
@@ -1297,6 +1619,7 @@
       toast('지우지 못했어요');
       return;
     }
+    rememberDeleted(item.id);   /* 다음에 서버에서 다시 받아도 되살아나지 않게 */
     closeDetail();
     render();
     toast('쿠폰을 지웠어요');
@@ -1315,7 +1638,15 @@
     } catch (err) { bytes = 0; }
     const kb = bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)}MB` : `${Math.max(1, Math.round(bytes / 1024))}KB`;
     const where = state.mode === 'idb' ? 'IndexedDB' : 'localStorage';
-    els.moreInfo.textContent = `쿠폰 ${total}개 (사용 가능 ${avail} · 사용완료 ${done}) · 사진 ${photos}장 · 저장 용량 약 ${kb} · ${where}`;
+    const meta = loadMeta();
+    const fromPickle = state.items.filter((item) => item.source === 'pickle').length;
+    const lockLine = state.locked
+      ? '🔒 잠김'
+      : `🔒 잠금 켜짐 · 피클이 보낸 쿠폰 ${fromPickle}장` +
+        (fromPickle && meta.mergedAt ? ` (${shortDate(new Date(meta.mergedAt).toISOString())} 확인)` : '');
+    els.moreInfo.innerHTML =
+      `<span>쿠폰 ${total}개 (사용 가능 ${avail} · 사용완료 ${done}) · 사진 ${photos}장 · 저장 용량 약 ${kb} · ${where}</span>` +
+      `<span class="more-lock">${esc(lockLine)}</span>`;
     els.moreWrap.hidden = false;
     lockBody();
   }
@@ -1380,6 +1711,7 @@
       toast('복원하지 못했어요. 저장 공간을 확인해 주세요.');
       return;
     }
+    forgetDeleted(clean.map((i) => i.id));   /* 백업으로 되살린 쿠폰은 지운 기록을 해제 */
     state.items = clean;
     render();
     toast(`${clean.length}개를 불러왔어요`);
@@ -1388,6 +1720,10 @@
   /* ── 이벤트 ───────────────────────── */
   function bindEvents() {
     els.fabAdd.addEventListener('click', () => openForm());
+
+    [els.lockBtnTop, els.lockBtnMore].forEach((btn) => {
+      if (btn) btn.addEventListener('click', lockNow);
+    });
 
     els.tabTabs.addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-tab]');
@@ -1586,8 +1922,7 @@
       stored = lsAll();
     }
     state.items = (stored || []).map(normalize);
-    render();
-    document.documentElement.dataset.ready = '1';
+    bootLock();
 
     if ('serviceWorker' in navigator) {
       const register = () => navigator.serviceWorker.register('./sw.js').catch(() => {});
@@ -1600,6 +1935,12 @@
     version: VERSION,
     get items() { return state.items; },
     get view() { return { tab: state.tab, cat: state.cat, q: state.q, mode: state.mode }; },
+    get locked() { return state.locked; },
+    get merge() { return state.merge ? { ...state.merge } : null; },
+    get meta() { return loadMeta(); },
+    unlock(password) { return tryPassword(password); },
+    lockNow,
+    mergeServerItems,
     get form() { return form; },
     get currentId() { return currentId; },
     get crop() {

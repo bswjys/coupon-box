@@ -4,6 +4,8 @@
     LD_LIBRARY_PATH=/workspace/.browserlibs/lib python3 test_app.py
 
 검증 항목
+  · 암호화 잠금 — 잠금 화면·오답 차단·panda 형식 비밀번호 해제(테스트용)·기억하기·잠금 버튼·로봇 차단
+  · 피클이 보낸 쿠폰 병합 — 지운 쿠폰은 안 돌아오고, 폰에서 고친 것은 덮이지 않음
   · PWA 자원(manifest · sw · 꽉 찬 사각형 아이콘), 첫 화면 2열 그리드와 첫 칸 ‘＋ 쿠폰 사진등록’
   · 사진 등록(압축 1600px JPEG · 3장 제한) · 등록·수정 폼 값 · IndexedDB 저장 · 새로고침 유지
   · 사진을 고르면 열리는 자르기 창 — 비율 칩(자유·1:1·3:4·4:3) · 모서리 드래그 · ↺ 90° 회전 · 자르기 적용/원본 그대로
@@ -21,6 +23,8 @@ import base64
 import io
 import json
 import os
+import secrets
+import shutil
 import socket
 import sys
 import threading
@@ -30,12 +34,21 @@ from zoneinfo import ZoneInfo
 
 from PIL import Image, ImageDraw, ImageFont
 from playwright.async_api import async_playwright
+from playwright.async_api import TimeoutError as PWTimeout
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(BASE))
 SHOTS = os.path.join(ROOT, "downloads", "coupon_box")
 FIX = os.path.join(BASE, ".dev", "fixtures")
+SERVE = os.path.join(BASE, ".dev", "app")     # 테스트용 복사본 (저장소에는 안 올라감)
 TODAY = datetime.now(ZoneInfo("Asia/Seoul")).date()
+
+TEST_PASS = "test-lock-1234"          # 테스트 전용 비밀번호 (실제 잠금 비밀번호가 아니다)
+ITERATIONS = 300_000
 
 PASS, FAIL, WARN, ERRORS, EXTERNAL = [], [], [], [], []
 
@@ -158,12 +171,53 @@ class QuietHandler(SimpleHTTPRequestHandler):
         pass
 
 
-def start_server():
+APP_FILES = [
+    "index.html", "app.js", "styles.css", "sw.js", "manifest.webmanifest",
+    "icon.svg", "icon-192.png", "icon-512.png", "icon-maskable-512.png", "icon-180.png",
+    "robots.txt", ".nojekyll",
+]
+
+
+def make_serve_dir():
+    """앱 파일을 복사해 두고, 그 안의 data.enc.json만 테스트용으로 바꿔 가며 쓴다."""
+    if os.path.isdir(SERVE):
+        shutil.rmtree(SERVE)
+    os.makedirs(SERVE, exist_ok=True)
+    for name in APP_FILES:
+        src = os.path.join(BASE, name)
+        if os.path.exists(src):
+            shutil.copy2(src, os.path.join(SERVE, name))
+    return SERVE
+
+
+def write_envelope(items, password=TEST_PASS, extra=None):
+    """앱이 읽는 data.enc.json을 만든다 (PBKDF2 300,000회 + AES-256-GCM)."""
+    payload = {"app": "coupon-box", "version": 1,
+               "generatedAt": datetime.now(ZoneInfo("Asia/Seoul")).isoformat(),
+               "items": items}
+    if extra:
+        payload.update(extra)
+    text = json.dumps(payload, ensure_ascii=False)
+    salt = secrets.token_bytes(16)
+    iv = secrets.token_bytes(12)
+    key = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt,
+                     iterations=ITERATIONS).derive(password.encode("utf-8"))
+    ct = AESGCM(key).encrypt(iv, text.encode("utf-8"), None)
+    env = {"v": 1, "alg": "AES-256-GCM", "kdf": "PBKDF2-SHA256", "iter": ITERATIONS,
+           "salt": base64.b64encode(salt).decode(), "iv": base64.b64encode(iv).decode(),
+           "ct": base64.b64encode(ct).decode()}
+    with open(os.path.join(SERVE, "data.enc.json"), "w", encoding="utf-8") as fh:
+        json.dump(env, fh)
+    return payload
+
+
+def start_server(directory=None):
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
     sock.close()
-    handler = lambda *a, **kw: QuietHandler(*a, directory=BASE, **kw)
+    root = directory or SERVE
+    handler = lambda *a, **kw: QuietHandler(*a, directory=root, **kw)
     srv = HTTPServer(("127.0.0.1", port), handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, port
@@ -223,9 +277,25 @@ async def new_page(browser, width=390, height=844, accept_downloads=True, dsf=1)
     raise last
 
 
-async def goto(page, port):
+async def goto(page, port, unlock=True):
     await page.goto(f"http://127.0.0.1:{port}/index.html", wait_until="networkidle")
     await page.wait_for_function("document.documentElement.dataset.ready === '1'")
+    if unlock:
+        await ensure_unlocked(page)
+
+
+async def ensure_unlocked(page, password=TEST_PASS):
+    """기억해 둔 비밀번호로 저절로 열렸는지 먼저 보고, 아니면 잠금 화면에서 연다."""
+    try:
+        await page.wait_for_selector("#app:not([hidden])", timeout=1500)
+        return True
+    except PWTimeout:
+        pass
+    if await page.is_visible("#lockScreen"):
+        await page.fill("#lockPass", password)
+        await page.click("#lockSubmit")
+    await page.wait_for_selector("#app:not([hidden])", timeout=25000)
+    return True
 
 
 async def seed(page, items):
@@ -298,11 +368,66 @@ async def run():
     starbucks_url = data_url_of(sb_photo)
     SEED = build_seed(starbucks_url)
 
+    make_serve_dir()
+    write_envelope([])          # 먼저 빈 암호문으로 — 잠금 화면과 기존 기능을 검사한다
     srv, port = start_server()
     print(f"· 검증 서버 http://127.0.0.1:{port}")
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
+
+        # ═════════════════════════════════════════════
+        print("\n[0] 암호화 잠금 (AES-256-GCM)")
+        ctxL, pageL = await new_page(browser)
+        await goto(pageL, port, unlock=False)
+        check("잠금 화면이 먼저 뜬다", await pageL.is_visible("#lockScreen"))
+        check("열기 전에는 앱이 가려져 있다", await pageL.is_hidden("#app"))
+        body_text = await pageL.evaluate("() => document.body.innerText")
+        check("열기 전 잠금 안내", "비밀번호를 입력하면" in body_text, body_text[:80])
+        check("잠금 화면에도 쿠폰이 그려지지 않는다",
+              await pageL.locator(".coupon").count() == 0
+              and await pageL.evaluate("() => document.getElementById('couponGrid').innerHTML === ''"))
+        check("이 기기에 기억하기 기본 켜짐",
+              await pageL.is_checked("#lockRemember"))
+        robots = await pageL.get_attribute('meta[name="robots"]', "content") or ""
+        check("robots noindex 메타", "noindex" in robots and "nofollow" in robots, robots)
+        robots_txt = await pageL.evaluate("""async () => {
+            const res = await fetch('./robots.txt');
+            return res.ok ? await res.text() : '';
+        }""")
+        check("robots.txt 전체 차단", "Disallow: /" in robots_txt, robots_txt.strip())
+
+        await pageL.fill("#lockPass", "wrong-password")
+        await pageL.click("#lockSubmit")
+        await pageL.wait_for_selector("#lockError:not([hidden])", timeout=10000)
+        check("틀린 비밀번호 안내", "맞지 않아요" in await pageL.inner_text("#lockError"),
+              await pageL.inner_text("#lockError"))
+        check("틀리면 앱이 열리지 않는다", await pageL.is_hidden("#app"))
+        check("틀리면 입력칸을 비운다", await pageL.input_value("#lockPass") == "")
+        await pageL.screenshot(path=os.path.join(SHOTS, "00_lock_wrong.png"))
+
+        await pageL.fill("#lockPass", TEST_PASS)
+        await pageL.click("#lockSubmit")
+        await pageL.wait_for_selector("#app:not([hidden])", timeout=25000)
+        check("맞는 비밀번호로 열림", await pageL.is_hidden("#lockScreen"))
+        check("기억하기로 비밀번호 저장",
+              await pageL.evaluate("() => !!localStorage.getItem('couponbox.pass.v1')"))
+        await pageL.screenshot(path=os.path.join(SHOTS, "00_lock_open.png"))
+
+        await pageL.reload(wait_until="networkidle")
+        await pageL.wait_for_selector("#app:not([hidden])", timeout=25000)
+        check("다시 열면 기억한 비밀번호로 바로 열림", await pageL.is_hidden("#lockScreen"))
+
+        await pageL.click("#lockBtnTop")
+        await pageL.wait_for_timeout(300)
+        check("잠금 버튼 → 잠금 화면", await pageL.is_visible("#lockScreen") and await pageL.is_hidden("#app"))
+        check("잠그면 목록을 비운다", await pageL.locator(".coupon").count() == 0)
+        check("잠그면 비밀번호 저장도 지운다",
+              await pageL.evaluate("() => !localStorage.getItem('couponbox.pass.v1')"))
+        await pageL.reload(wait_until="networkidle")
+        await pageL.wait_for_function("document.documentElement.dataset.ready === '1'")
+        check("지운 뒤 새로 고치면 다시 잠금", await pageL.is_visible("#lockScreen"))
+        await ctxL.close()
 
         # ═════════════════════════════════════════════
         print("\n[1] PWA 자원 · 첫 화면 구조")
@@ -363,9 +488,11 @@ async def run():
         check("manifest 테마 #F2F4F6", manifest.get("theme_color") == "#F2F4F6", str(manifest.get("theme_color")))
         check("manifest 시작 주소", manifest.get("start_url") == "./")
         sw = await page0.evaluate("fetch('./sw.js').then(r => r.text())")
-        check("sw 캐시 이름 coupon-box-v4", "coupon-box-v4" in sw)
+        check("sw 캐시 이름 coupon-box-v5", "coupon-box-v5" in sw)
         html = await page0.evaluate("fetch('./index.html').then(r => r.text())")
-        check("index 버전 쿼리", "styles.css?v=4" in html and "app.js?v=4" in html)
+        check("index 버전 쿼리", "styles.css?v=5" in html and "app.js?v=5" in html)
+        check("data.enc.json 제공 (암호문만)", await page0.evaluate("fetch('./data.enc.json').then(r => r.ok)"))
+        check("robots.txt 제공", await page0.evaluate("fetch('./robots.txt').then(r => r.ok)"))
         for asset in ["icon.svg", "icon-180.png", "icon-192.png", "icon-512.png",
                       "icon-maskable-512.png", "manifest.webmanifest", "app.js", "styles.css"]:
             ok = await page0.evaluate(f"fetch('./{asset}').then(r => r.ok)")
@@ -1170,6 +1297,7 @@ async def run():
             await ctxC.set_offline(True)
             await pageC.reload(wait_until="domcontentloaded")
             await pageC.wait_for_function("document.documentElement.dataset.ready === '1'", timeout=15000)
+            await pageC.wait_for_selector("#app:not([hidden])", timeout=15000)
             check("오프라인에서도 앱이 열림", True)
             check("오프라인 목록", await pageC.locator(".coupon").count() == 6,
                   f"{await pageC.locator('.coupon').count()}건")
@@ -1185,11 +1313,117 @@ async def run():
                 pass
             await ctxC.close()
 
+
+        # ═════════════════════════════════════════════
+        print("\n[13] 피클이 보낸 쿠폰 병합 — 폰에서 손댄 것을 덮지 않는다")
+        anchor = int(datetime(2026, 12, 1, tzinfo=ZoneInfo("Asia/Seoul")).timestamp() * 1000)
+
+        def gift(sid, name, brand, cat, expiry, amount=None, memo="", updated=None, photos=None):
+            return dict(id=sid, brand=brand, name=name, category=cat, expiry=expiry,
+                        giver="", memo=memo, amount=amount, source="pickle",
+                        balance=amount, photos=photos or [], used=False, usedAt=None,
+                        createdAt=anchor, updatedAt=updated if updated is not None else anchor)
+
+        bundle = [
+            gift("srv-a", "카페 모바일 금액권 3만원권", "카페", "cafe", "2027-01-17", 30000,
+                "바코드 1234 5678 9012 3456", photos=[starbucks_url]),
+            gift("srv-b", "카페 모바일 금액권 1만원권", "카페", "cafe", "2027-03-05", 10000,
+                "바코드 2234 5678 9012 3456"),
+            gift("srv-c", "주유 모바일 상품권 3만원권", "주유", "etc", "2027-03-12", 30000,
+                "바코드 3234 5678 90"),
+            gift("srv-d", "케이크 조각 + 카페라떼 2잔 세트", "카페", "cafe",
+                "2027-05-12", None, "바코드 4234 5678 9012"),
+        ]
+        write_envelope(bundle)
+
+        ctxM, pageM = await new_page(browser)
+        await goto(pageM, port)
+        check("처음 받은 쿠폰 4장이 그리드에",
+              sorted(await card_ids(pageM)) == ["srv-a", "srv-b", "srv-c", "srv-d"],
+              str(await card_ids(pageM)))
+        first = await pageM.evaluate("() => window.__couponbox.merge")
+        check("병합 결과 added=4", first and first["added"] == 4, str(first))
+        check("받은 쿠폰 사진도 함께 온다",
+              await pageM.locator('.coupon[data-id="srv-a"] .thumb img').count() == 1)
+        dday = (date(2027, 1, 17) - TODAY).days
+        check("받은 쿠폰 D-day",
+              await pageM.inner_text('.coupon[data-id="srv-a"] .dday') == f"D-{dday}",
+              await pageM.inner_text('.coupon[data-id="srv-a"] .dday'))
+        check("금액권 표시", "30,000원" in await pageM.inner_text('.coupon[data-id="srv-a"] .coupon-sub'),
+              await pageM.inner_text('.coupon[data-id="srv-a"] .coupon-sub'))
+
+        # 폰에서 사용완료 · 유효기간 수정 · 삭제 · 내 쿠폰 추가
+        await open_detail(pageM, "srv-c")
+        await pageM.click("#detailUse")
+        await pageM.wait_for_timeout(400)
+        await open_detail(pageM, "srv-d")
+        await pageM.click("#detailEdit")
+        await pageM.wait_for_selector("#addWrap:not([hidden])")
+        await pageM.fill("#fExpiry", "2027-04-04")
+        await pageM.click("#addSave")
+        await pageM.wait_for_timeout(500)
+        await open_detail(pageM, "srv-b")
+        await pageM.click("#detailDelete")
+        await pageM.wait_for_selector("#confirmWrap:not([hidden])")
+        await pageM.click("#confirmOk")
+        await pageM.wait_for_timeout(500)
+        await pageM.evaluate("""async () => {
+            const mine = window.__couponbox.items.slice();
+            mine.push({ id: 'local-1', brand: '이디야', name: '아이스 아메리카노', category: 'cafe',
+                        expiry: '2027-02-02', photos: [], createdAt: 1, updatedAt: 1 });
+            await window.__couponbox.replaceAll(mine);
+        }""")
+        await pageM.wait_for_timeout(300)
+        meta_before = await pageM.evaluate("() => window.__couponbox.meta")
+        check("지운 쿠폰 id 기록", "srv-b" in meta_before.get("deletedIds", {}), str(meta_before)[:120])
+
+        await pageM.reload(wait_until="networkidle")
+        await ensure_unlocked(pageM)
+        await pageM.wait_for_timeout(400)
+        after = sorted(await card_ids(pageM))
+        check("다시 받아 와도 지운 쿠폰은 안 돌아온다", "srv-b" not in after, str(after))
+        check("내 쿠폰은 그대로", "local-1" in after, str(after))
+        merge2 = await pageM.evaluate("() => window.__couponbox.merge")
+        check("병합 — 건너뜀 1 (지운 쿠폰)", merge2 and merge2["skipped"] == 1, str(merge2))
+        check("병합 — 덮어쓰지 않고 지킴 3", merge2 and merge2["kept"] == 3, str(merge2))
+        used_c = await pageM.evaluate(
+            "() => (window.__couponbox.items.find(i => i.id === 'srv-c') || {}).used")
+        check("폰에서 사용완료한 쿠폰 유지", used_c is True, str(used_c))
+        exp_d = await pageM.evaluate(
+            "() => (window.__couponbox.items.find(i => i.id === 'srv-d') || {}).expiry")
+        check("폰에서 고친 유효기간 유지", exp_d == "2027-04-04", str(exp_d))
+
+        # 서버 판이 더 새로우면(내용을 실제로 고쳐 다시 보낸 경우) 새 내용으로 바뀐다
+        bundle2 = [dict(it) for it in bundle if it["id"] != "srv-b"]
+        for it in bundle2:
+            if it["id"] == "srv-a":
+                it["name"] = "카페 모바일 금액권 3만원권 (재발급)"
+                it["updatedAt"] = anchor + 100000
+        write_envelope(bundle2)
+        await pageM.reload(wait_until="networkidle")
+        await ensure_unlocked(pageM)
+        await pageM.wait_for_timeout(400)
+        merge3 = await pageM.evaluate("() => window.__couponbox.merge")
+        check("새 판으로 온 쿠폰은 새 내용으로", merge3 and merge3["updated"] == 1, str(merge3))
+        name_a = await pageM.evaluate(
+            "() => (window.__couponbox.items.find(i => i.id === 'srv-a') || {}).name")
+        check("새 제목 반영", name_a and "재발급" in name_a, str(name_a))
+        used_c2 = await pageM.evaluate(
+            "() => (window.__couponbox.items.find(i => i.id === 'srv-c') || {}).used")
+        check("새 판이 와도 내 사용완료는 유지", used_c2 is True, str(used_c2))
+        await pageM.screenshot(path=os.path.join(SHOTS, "05_merged.png"))
+        await pageM.click("#moreBtn")
+        await pageM.wait_for_selector("#moreWrap:not([hidden])")
+        info_m = await pageM.inner_text("#moreInfo")
+        check("더보기에 받은 쿠폰 수 표시", "피클이 보낸 쿠폰 3장" in info_m, info_m)
+        await pageM.click("#moreClose")
+        await ctxM.close()
+
         await browser.close()
     srv.shutdown()
 
     # ═════════════════════════════════════════════
-    print("\n[13] 외부 전송 · 콘솔 오류")
+    print("\n[14] 외부 전송 · 콘솔 오류")
     check("외부 서버로 보내는 요청 0", len(EXTERNAL) == 0, " | ".join(EXTERNAL[:3]))
     real_errors = [e for e in ERRORS if "favicon" not in e.lower()
                    and "ERR_INTERNET_DISCONNECTED" not in e]
